@@ -21,11 +21,13 @@ on:
         type: string
         default: ""
 
-      deploy_to_aws:
-        description: "Enable Docker and AWS deployment for Node.js"
+      
+      deployment_target:
+        description: "Select deployment target: aws or gcp"
         required: false
-        type: boolean
-        default: false
+        type: string
+        default: "aws"
+
 
     outputs:
       detected_language:
@@ -379,7 +381,7 @@ jobs:
         ${{
           always() &&
           github.event_name == 'push' &&
-          inputs.deploy_to_aws == true &&
+          inputs.deployment_target == 'aws' &&
           needs.detect.result == 'success' &&
           needs.trivy-scan.result == 'success' &&
           needs.nodejs-test.result == 'success' &&
@@ -454,3 +456,20 @@ jobs:
           service: multilanguage-nodejs-service
           wait-for-service-stability: true
 
+
+  gcp-not-configured:
+    name: GCP Deployment Not Configured Yet
+
+    if: >-
+      ${{
+        github.event_name == 'workflow_dispatch' &&
+        inputs.deployment_target == 'gcp'
+      }}
+
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Explain GCP deployment status
+        run: |
+          echo "GCP deployment is not configured yet."
+          exit 1
