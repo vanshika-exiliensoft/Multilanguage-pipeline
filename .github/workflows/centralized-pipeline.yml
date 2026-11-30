@@ -26,7 +26,7 @@ on:
         description: "Choose deployment cloud"
         required: false
         type: string
-        default: "aws"
+        default: "gcp"
 
 
     outputs:
@@ -372,34 +372,25 @@ jobs:
           app_directory: ${{ inputs.app_directory }}
 
 
-  # Docker Build, Image Scan, ECR Push and ECS Deployment
-  docker-aws-deploy:
-    name: Docker Build and AWS ECS Deployment
+ 
+  # Docker Build and Trivy Image Scan
+  docker-build-trivy:
+    name: Docker Build and Trivy Scan
     needs: [detect, trivy-scan, nodejs-test]
 
     if: >-
-        ${{
-          always() &&
-          github.event_name == 'push' &&
-          inputs.deployment_target == 'aws' &&
-          needs.detect.result == 'success' &&
-          needs.trivy-scan.result == 'success' &&
-          needs.nodejs-test.result == 'success' &&
-          needs.detect.outputs.language == 'nodejs'
-        }}
+      ${{
+        needs.detect.result == 'success' &&
+        needs.trivy-scan.result == 'success' &&
+        needs.nodejs-test.result == 'success' &&
+        needs.detect.outputs.language == 'nodejs'
+      }}
 
     runs-on: ubuntu-latest
 
-    permissions:
-      contents: read
-      id-token: write
-
     env:
-      AWS_REGION: ap-south-1
-      ECR_REPOSITORY: multilanguage-pipeline
-      ECS_CLUSTER: multilanguage-cluster
-      ECS_SERVICE: multilanguage-nodejs-service
-      IMAGE_TAG: sha-${{ github.sha }}-${{ github.run_number }}-${{ github.run_attempt }}
+      IMAGE_NAME: multilanguage-app
+      IMAGE_TAG: ${{ github.sha }}
       APP_DIRECTORY: ${{ inputs.app_directory }}
 
     steps:
@@ -408,86 +399,225 @@ jobs:
 
       - name: Build Docker Image
         run: |
+          set -euo pipefail
           docker build \
-            -t "$ECR_REPOSITORY:$IMAGE_TAG" \
+            -t "$IMAGE_NAME:$IMAGE_TAG" \
             "$APP_DIRECTORY"
 
-      - name: Scan Docker Image
+      - name: Verify Docker Image
+        run: docker image inspect "$IMAGE_NAME:$IMAGE_TAG"
+
+      - name: Trivy Image Security Scan
         uses: aquasecurity/trivy-action@v0.36.0
         with:
-          image-ref: multilanguage-pipeline:sha-${{ github.sha }}-${{ github.run_number }}-${{ github.run_attempt }}
+          image-ref: multilanguage-app:${{ github.sha }}
           format: table
           severity: HIGH,CRITICAL
           ignore-unfixed: true
           exit-code: '1'
 
-      
-      - name: Debug GitHub OIDC Claims
-        uses: actions/github-script@v7
+      - name: Save Docker Image
+        run: docker save "$IMAGE_NAME:$IMAGE_TAG" -o image.tar
+
+      - name: Upload Docker Image Artifact
+        uses: actions/upload-artifact@v4
         with:
-          script: |
-            const token = await core.getIDToken('sts.amazonaws.com');
-            const payload = JSON.parse(
-              Buffer.from(token.split('.')[1], 'base64url').toString()
-            );
-
-            core.info(`OIDC issuer: ${payload.iss}`);
-            core.info(`OIDC audience: ${payload.aud}`);
-            core.info(`OIDC subject: ${payload.sub}`);
+          name: nodejs-docker-image
+          path: image.tar
+          retention-days: 1
 
 
-      - name: Configure AWS OIDC
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          role-to-assume: arn:aws:iam::864899835094:role/MultilanguageGitHubActionsRole
-          aws-region: ap-south-1
-
-      - name: Verify AWS Identity
-        run: aws sts get-caller-identity
-
-      - name: Login to Amazon ECR
-        id: login-ecr
-        uses: aws-actions/amazon-ecr-login@v2
-
-      - name: Push Docker Image to ECR
-        env:
-          REGISTRY: ${{ steps.login-ecr.outputs.registry }}
-        run: |
-          docker tag "$ECR_REPOSITORY:$IMAGE_TAG" \
-            "$REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
-
-          docker push "$REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
-
-      - name: Render ECS Task Definition
-        id: task-def
-        uses: aws-actions/amazon-ecs-render-task-definition@v1
-        with:
-          task-definition: ${{ inputs.app_directory }}/task-definition.json
-          container-name: nodejs-app
-          image: ${{ steps.login-ecr.outputs.registry }}/multilanguage-pipeline:sha-${{ github.sha }}-${{ github.run_number }}-${{ github.run_attempt }}
-
-      - name: Deploy to ECS Fargate
-        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
-        with:
-          task-definition: ${{ steps.task-def.outputs.task-definition }}
-          cluster: multilanguage-cluster
-          service: multilanguage-nodejs-service
-          wait-for-service-stability: true
-
-
-  gcp-not-configured:
-    name: GCP Deployment Not Configured Yet
+  
+  
+  # GCP Cloud Run Deployment using Floci
+  gcp-deployment:
+    name: GCP Cloud Run Deployment
+    needs: [docker-build-trivy]
 
     if: >-
       ${{
-        github.event_name == 'workflow_dispatch' &&
-        inputs.deployment_target == 'gcp'
+        github.event_name == 'push' &&
+        inputs.deployment_target == 'gcp' &&
+        needs.docker-build-trivy.result == 'success'
       }}
 
     runs-on: ubuntu-latest
 
+    env:
+      FLOCI_PROJECT: floci-local
+      FLOCI_REGION: asia-south2
+      FLOCI_SERVICE: nodejs-${{ github.run_id }}-${{ github.run_attempt }}
+      IMAGE_NAME: multilanguage-app
+      IMAGE_TAG: ${{ github.sha }}
+
     steps:
-      - name: Explain GCP deployment status
+      #  Download Docker Image Artifact
+      - name: Download Docker Image
+        uses: actions/download-artifact@v4
+        with:
+          name: nodejs-docker-image
+          path: .
+
+      #  Load Docker Image
+      - name: Load Docker Image
+        run: docker load -i image.tar
+
+      #  Start Floci GCP Emulator
+      - name: Start Floci GCP Emulator
         run: |
-          echo "GCP deployment is not configured yet."
+          set -euo pipefail
+
+          docker run -d \
+            --name floci-gcp \
+            -p 4588:4588 \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            -e FLOCI_GCP_HOSTNAME=floci-gcp \
+            -e FLOCI_GCP_BASE_URL=http://floci-gcp:4588 \
+            -e FLOCI_GCP_STORAGE_MODE=hybrid \
+            floci/floci-gcp:0.13.0
+
+      # Wait for Floci Health
+      - name: Wait for Floci Health
+        run: |
+          set -euo pipefail
+
+          for i in $(seq 1 30); do
+            if curl --silent --fail \
+              http://127.0.0.1:4588/health; then
+              echo "Floci is ready."
+              exit 0
+            fi
+
+            echo "Waiting for Floci: attempt $i"
+            sleep 2
+          done
+
+          docker logs floci-gcp
           exit 1
+
+      # Deploy Image to Floci Cloud Run
+      - name: Deploy to Floci Cloud Run
+        run: |
+          set -euo pipefail
+
+          jq -n \
+            --arg image "$IMAGE_NAME:$IMAGE_TAG" \
+            '{
+              template: {
+                containers: [
+                  {
+                    image: $image,
+                    ports: [
+                      {
+                        containerPort: 8080
+                      }
+                    ]
+                  }
+                ]
+              }
+            }' > cloudrun-service.json
+
+          API="http://127.0.0.1:4588/v2/projects/$FLOCI_PROJECT/locations/$FLOCI_REGION/services"
+
+          curl --silent --show-error --fail \
+            -X POST \
+            -H "Content-Type: application/json" \
+            -d @cloudrun-service.json \
+            "$API?serviceId=$FLOCI_SERVICE" \
+            -o cloudrun-create-response.json
+
+          cat cloudrun-create-response.json | jq .
+
+          READY=false
+
+          for i in $(seq 1 30); do
+            curl --silent --show-error --fail \
+              "$API/$FLOCI_SERVICE" \
+              -o cloudrun-service-status.json
+
+            STATE=$(jq -r \
+              '.terminalCondition.state // empty' \
+              cloudrun-service-status.json)
+
+            echo "Cloud Run state: ${STATE:-PROVISIONING}"
+
+            if [ "$STATE" = "CONDITION_SUCCEEDED" ]; then
+              READY=true
+              break
+            fi
+
+            if [ "$STATE" = "CONDITION_FAILED" ]; then
+              cat cloudrun-service-status.json
+              exit 1
+            fi
+
+            sleep 2
+          done
+
+          if [ "$READY" != "true" ]; then
+            cat cloudrun-service-status.json
+            docker logs floci-gcp
+            exit 1
+          fi
+
+          SERVICE_URL=$(jq -r '.uri' cloudrun-service-status.json)
+
+          SERVICE_HOST=$(echo "$SERVICE_URL" | sed -E 's#https?://([^/:]+).*#\1#')
+
+          echo "Cloud Run URL: $SERVICE_URL"
+          echo "Cloud Run Host: $SERVICE_HOST"
+
+          echo "SERVICE_URL=$SERVICE_URL" >> "$GITHUB_ENV"
+          echo "SERVICE_HOST=$SERVICE_HOST" >> "$GITHUB_ENV"
+
+      # Verify Cloud Run Application
+      - name: Verify Cloud Run Application
+        run: |
+          set -euo pipefail
+
+          STATUS=$(curl --silent --show-error \
+            --noproxy '*' \
+            -o application-response.json \
+            -w '%{http_code}' \
+            -H "Host: $SERVICE_HOST" \
+            http://127.0.0.1:4588/)
+
+          echo "HTTP status: $STATUS"
+          cat application-response.json
+
+          case "$STATUS" in
+            2??)
+              echo "Floci Cloud Run deployment successful."
+              ;;
+            *)
+              echo "Cloud Run application health check failed."
+              exit 1
+              ;;
+          esac
+
+      # Display Deployment Information
+      - name: Display Floci Deployment
+        if: always()
+        run: |
+          echo "Project: $FLOCI_PROJECT"
+          echo "Region: $FLOCI_REGION"
+          echo "Service: $FLOCI_SERVICE"
+
+          docker ps -a
+          docker logs floci-gcp --tail 40 || true
+
+
+
+  # AWS Deployment Temporarily Disabled
+  aws-deployment:
+    name: AWS Deployment (Disabled)
+    runs-on: ubuntu-latest
+
+    if: ${{ false }}
+
+    steps:
+      - name: AWS Deployment Disabled
+        run: echo "AWS deployment is currently disabled."
+
+
+  
