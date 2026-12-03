@@ -21,6 +21,14 @@ on:
         type: string
         default: ""
 
+      
+      deployment_target:
+        description: "Choose deployment cloud"
+        required: false
+        type: string
+        default: "aws"
+
+
     outputs:
       detected_language:
         description: Detected application language
@@ -31,7 +39,10 @@ on:
         value: ${{ jobs.resolve-version.outputs.version }}
 
 permissions:
-  contents: read
+  contents: write
+  issues: write
+  pull-requests: write
+  security-events: write
 
 jobs:
 
@@ -131,6 +142,10 @@ jobs:
     if: >-
       ${{
         github.event_name == 'push' &&
+        (
+          github.ref == 'refs/heads/develop' ||
+          github.ref == 'refs/heads/feat-docker-multicloud-deployment'
+        ) &&
         needs.detect.result == 'success' &&
         needs.resolve-version.result == 'success' &&
         needs.trivy-scan.result == 'success'
@@ -200,7 +215,16 @@ jobs:
   nodejs-test:
     name: Node.js Test
     needs: [detect, resolve-version, nodejs-build]
-    if: needs.detect.outputs.language == 'nodejs'
+
+    if: >-
+      ${{
+        always() &&
+        needs.detect.result == 'success' &&
+        needs.resolve-version.result == 'success' &&
+        needs.detect.outputs.language == 'nodejs' &&
+        needs.nodejs-build.result == 'success'
+      }}
+
     runs-on: ubuntu-latest
 
     steps:
@@ -346,3 +370,124 @@ jobs:
         with:
           php_version: ${{ needs.resolve-version.outputs.version }}
           app_directory: ${{ inputs.app_directory }}
+
+
+  # Docker Build, Image Scan, ECR Push and ECS Deployment
+  docker-aws-deploy:
+    name: Docker Build and AWS ECS Deployment
+    needs: [detect, trivy-scan, nodejs-test]
+
+    if: >-
+        ${{
+          always() &&
+          github.event_name == 'push' &&
+          inputs.deployment_target == 'aws' &&
+          needs.detect.result == 'success' &&
+          needs.trivy-scan.result == 'success' &&
+          needs.nodejs-test.result == 'success' &&
+          needs.detect.outputs.language == 'nodejs'
+        }}
+
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      id-token: write
+
+    env:
+      AWS_REGION: ap-south-1
+      ECR_REPOSITORY: multilanguage-pipeline
+      ECS_CLUSTER: multilanguage-cluster
+      ECS_SERVICE: multilanguage-nodejs-service
+      IMAGE_TAG: sha-${{ github.sha }}-${{ github.run_number }}-${{ github.run_attempt }}
+      APP_DIRECTORY: ${{ inputs.app_directory }}
+
+    steps:
+      - name: Checkout Application Repository
+        uses: actions/checkout@v4
+
+      - name: Build Docker Image
+        run: |
+          docker build \
+            -t "$ECR_REPOSITORY:$IMAGE_TAG" \
+            "$APP_DIRECTORY"
+
+      - name: Scan Docker Image
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: multilanguage-pipeline:sha-${{ github.sha }}-${{ github.run_number }}-${{ github.run_attempt }}
+          format: table
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+
+      
+      - name: Debug GitHub OIDC Claims
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const token = await core.getIDToken('sts.amazonaws.com');
+            const payload = JSON.parse(
+              Buffer.from(token.split('.')[1], 'base64url').toString()
+            );
+
+            core.info(`OIDC issuer: ${payload.iss}`);
+            core.info(`OIDC audience: ${payload.aud}`);
+            core.info(`OIDC subject: ${payload.sub}`);
+
+
+      - name: Configure AWS OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::864899835094:role/MultilanguageGitHubActionsRole
+          aws-region: ap-south-1
+
+      - name: Verify AWS Identity
+        run: aws sts get-caller-identity
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Push Docker Image to ECR
+        env:
+          REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+        run: |
+          docker tag "$ECR_REPOSITORY:$IMAGE_TAG" \
+            "$REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
+
+          docker push "$REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
+
+      - name: Render ECS Task Definition
+        id: task-def
+        uses: aws-actions/amazon-ecs-render-task-definition@v1
+        with:
+          task-definition: ${{ inputs.app_directory }}/task-definition.json
+          container-name: nodejs-app
+          image: ${{ steps.login-ecr.outputs.registry }}/multilanguage-pipeline:sha-${{ github.sha }}-${{ github.run_number }}-${{ github.run_attempt }}
+
+      - name: Deploy to ECS Fargate
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
+        with:
+          task-definition: ${{ steps.task-def.outputs.task-definition }}
+          cluster: multilanguage-cluster
+          service: multilanguage-nodejs-service
+          wait-for-service-stability: true
+
+
+  gcp-not-configured:
+    name: GCP Deployment Not Configured Yet
+
+    if: >-
+      ${{
+        github.event_name == 'workflow_dispatch' &&
+        inputs.deployment_target == 'gcp'
+      }}
+
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Explain GCP deployment status
+        run: |
+          echo "GCP deployment is not configured yet."
+          exit 1
